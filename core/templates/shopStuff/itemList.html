@@ -13,7 +13,7 @@
             <div class="card-body">
                 <p class="card-text">A list of all items you are shown as selling/buying.</p>
                 {% if currentStock > 0 or totalPossible > 0 %}
-                <p class="card-text">Current Overall Stock Levels: <code>{{ "{:,}".format(currentStock)}}</code>/<code>{{"{:,}".format(totalPossible)}}</code> (<code>{{((currentStock/totalPossible)*100) | round(2) if item.MaxStock else 100}}%</code>)</p>
+                <p class="card-text">Current Overall Stock Levels: <code>{{ "{:,}".format(currentStock)}}</code>/<code>{{"{:,}".format(totalPossible)}}</code> (<code>{{((currentStock/totalPossible)*100) | round(2) if totalPossible else 100}}%</code>)</p>
                 {% endif %}
             </div>
         </div>
