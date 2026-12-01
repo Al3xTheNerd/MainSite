@@ -1,16 +1,20 @@
-from flask import render_template, request, flash, redirect, url_for, jsonify
+from flask import render_template, request, flash, redirect, url_for, jsonify, make_response
 from core import app, db
 from core.decorators.auth import permission_level_required
 from flask_login import current_user
 from typing import List, Dict, Any
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 import re
+import hmac
+import secrets
 from core.models import (
     Items,
     ShopLogs,
     User,
     Shops,
-    Outs
+    Outs,
+    ShopBatch,
+    ShopApiToken
 )
 
 defaultShopName = "Default (Unsorted)"
@@ -811,7 +815,9 @@ def ShopViewShops():
 def getOrCreateListing(ItemName: str, Action: str | None, Amount: int, PricePerItem: float | None = None, username = None) -> Items:
     if PricePerItem:
         UntaxedPrice = round(PricePerItem / 0.99, 2)
-    item: Items | None = Items.query.filter_by(Name = ItemName, ShopOwner = username).first()
+    item: Items | None = Items.query.filter(
+        Items.ShopOwner == username, db.func.lower(Items.Name) == ItemName.lower()
+    ).first()
     if not item:
         item = Items()
         item.Name = ItemName
@@ -826,7 +832,7 @@ def getOrCreateListing(ItemName: str, Action: str | None, Amount: int, PricePerI
         if PricePerItem:
             item.SellPrice = UntaxedPrice # type: ignore
         db.session.add(item)
-        db.session.commit()
+        db.session.flush()
     currentStockLevel = item.StockLevel
     match Action:
         case "add":
@@ -841,7 +847,6 @@ def getOrCreateListing(ItemName: str, Action: str | None, Amount: int, PricePerI
             pass
     if PricePerItem:
         item.SellPrice = UntaxedPrice # type: ignore
-    db.session.commit()
     return item
 
 
@@ -871,8 +876,33 @@ def ShopFixOld():
 
 @app.route('/hook', methods=['POST'])
 def hook():
-    data = request.get_json()
-    for message in data["messages"]:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
+        return jsonify(error="Expected a messages array"), 400
+    batch_id = data.get("batchId")
+    if batch_id is not None and (not isinstance(batch_id, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", batch_id)):
+        return jsonify(error="Invalid batchId"), 400
+    if batch_id and db.session.get(ShopBatch, batch_id):
+        return jsonify(ok=True, duplicate=True), 200
+    try:
+        for message in data["messages"]:
+            if not isinstance(message, dict) or not all(key in message for key in ("type", "message", "username", "time")):
+                raise ValueError("Invalid shop message")
+            _record_shop_message(message)
+        if batch_id:
+            db.session.add(ShopBatch(id=batch_id, received_at=int(time.time() * 1000)))
+        db.session.commit()
+    except ValueError as error:
+        db.session.rollback()
+        return jsonify(error=str(error)), 400
+    except Exception:
+        db.session.rollback()
+        app.logger.exception("Shop batch failed")
+        return jsonify(error="Shop batch was not saved"), 503
+    return jsonify(ok=True), 200
+
+
+def _record_shop_message(message):
         appendStr = ""
         if "itemList" in message:
             appendStr += "("
@@ -880,7 +910,6 @@ def hook():
             appendStr += ")"
             if appendStr == "()":
                 appendStr = ""
-        print(message)
         match message["type"]:
             case "to":
                 
@@ -892,10 +921,12 @@ def hook():
                     name = match.group(1)
                     quantity = int(match.group(2))
                     item = getOrCreateListing(match.group(3) + appendStr, "add", quantity, username=message["username"])
-                    money = float(match.group(4).replace(',', ''))
+                    money = float(match.group(4).replace(',', '')) if match.group(4) else 0.0
 
                     item.BuyPrice = round(money/quantity, 2)
                     db.session.add(ShopLogs(Type = "to", Interactor = name, Quantity = quantity, Item = item.id, TimeStamp = message["time"], ShopOwner=message["username"], Money = money)) # type: ignore
+                else:
+                    raise ValueError("Unrecognized sale message")
             case "from":
                 pattern = r"(\w+)\s+purchased\s+(\d+)\s+(.+?)\s+from your shop, and you earned\s+\$([\d,]+(?:\.\d+)?)"
                 match = re.search(pattern, message["message"])
@@ -905,6 +936,8 @@ def hook():
                     dollars = float(match.group(4).replace(',', ''))
                     item = getOrCreateListing(match.group(3) + appendStr, "subtract", quantity, dollars/quantity, username=message["username"])
                     db.session.add(ShopLogs(Type = "from", Interactor = name, Quantity = quantity, Item = item.id, Money = dollars, TimeStamp = message["time"], ShopOwner=message["username"])) # type: ignore
+                else:
+                    raise ValueError("Unrecognized purchase message")
             case "out":
                 pattern = r"Your shop at (-?\d+),\s*(-?\d+),\s*(-?\d+) has run out of (.+)!"
                 match = re.search(pattern, message["message"])
@@ -915,9 +948,52 @@ def hook():
                     item = getOrCreateListing(match.group(4) + appendStr, None, 0, None, message["username"])
                     db.session.add(
                         Outs(Item = item.id, XCoord = x, YCoord = y, ZCoord = z, ShopOwner = message["username"])) # type: ignore
-                    print(f"Shop at {x}, {y}, {z} ran out of {item}")
+                else:
+                    raise ValueError("Unrecognized out-of-stock message")
+            case "metadata":
+                name = message.get("itemName")
+                if not isinstance(name, str) or not name or len(name) > 150:
+                    raise ValueError("Invalid item name")
+                item = getOrCreateListing(name, None, 0, None, message["username"])
+                for field, attribute in (("maxStock", "MaxStock"), ("buyPrice", "BuyPrice"),
+                                         ("sellPrice", "SellPrice")):
+                    value = message.get(field)
+                    if value is not None:
+                        if not isinstance(value, (int, float)) or value < 0:
+                            raise ValueError("Invalid " + field)
+                        setattr(item, attribute, value)
             case _:
-                pass
+                raise ValueError("Unknown shop message type")
+
+
+@app.route('/api/shop/items/<username>', methods=['GET'])
+def shop_items_api(username):
+    if User.query.filter_by(username=username).one_or_none() is None:
+        return jsonify(error="Unknown shop owner"), 404
+    token = db.session.get(ShopApiToken, username)
+    supplied = request.headers.get("X-Shop-Token", "")
+    if token is None or not hmac.compare_digest(token.token, supplied):
+        return jsonify(error="Invalid shop API token"), 401
+    items = Items.query.filter(Items.ShopOwner == username, Items.Excluded != 1).order_by(Items.Name).all()
+    response = jsonify(owner=username, items=[{
+        "id": item.id, "name": item.Name, "shop": item.Shop or 0,
+        "stock": item.StockLevel or 0, "maxStock": item.MaxStock or 0,
+        "lowStockAlert": item.LowStockAlert or 0,
+        "buyPrice": item.BuyPrice or 0, "sellPrice": item.SellPrice or 0
+    } for item in items])
+    response.headers["Cache-Control"] = "no-store"
+    return response, 200
+
+
+@permission_level_required(10)
+@app.route('/shop/api-token', methods=['GET'])
+def shop_api_token():
+    token = db.session.get(ShopApiToken, current_user.username)
+    if token is None:
+        token = ShopApiToken(owner=current_user.username, token=secrets.token_urlsafe(32))
+        db.session.add(token)
         db.session.commit()
-    return '', 200
+    response = make_response(render_template("shopStuff/apiToken.html", token=token.token))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
